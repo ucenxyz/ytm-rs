@@ -3,27 +3,47 @@
   <h1>Aeri</h1>
   <p><strong>YouTube Music in a fast, native desktop app.</strong></p>
   <p>Built in Rust with egui and rodio. No Electron, no browser-based player, and around 130 MB of memory while playing.</p>
+  <p>Custom fork of <a href="https://github.com/grapedjuice/ytm-rs">grapedjuice/ytm-rs</a> with GPU-accelerated video playback (<code>libmpv</code>) and a customized Video Mini Player (PiP).</p>
   <p>Aeri used to be called ytm-rs. This repository, the command and some file names still use that name.</p>
 
   <p>
-    <a href="https://github.com/grapedjuice/ytm-rs/releases/latest"><img src="https://img.shields.io/github/v/release/grapedjuice/ytm-rs?style=flat-square&color=ff4e45" alt="Latest release"></a>
-    <a href="https://github.com/grapedjuice/ytm-rs/releases"><img src="https://img.shields.io/github/downloads/grapedjuice/ytm-rs/total?style=flat-square&color=ff4e45" alt="Downloads"></a>
+    <a href="https://github.com/ucenxyz/ytm-rs/releases/latest"><img src="https://img.shields.io/github/v/release/ucenxyz/ytm-rs?style=flat-square&color=ff4e45" alt="Latest release"></a>
+    <a href="https://github.com/ucenxyz/ytm-rs/releases"><img src="https://img.shields.io/github/downloads/ucenxyz/ytm-rs/total?style=flat-square&color=ff4e45" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square" alt="Platforms">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/grapedjuice/ytm-rs?style=flat-square&color=333" alt="License: GPL-3.0"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/ucenxyz/ytm-rs?style=flat-square&color=333" alt="License: GPL-3.0"></a>
     <a href="https://ko-fi.com/grapedjuice"><img src="https://img.shields.io/badge/Ko--fi-support-ff4e45?style=flat-square&logo=kofi&logoColor=white" alt="Support on Ko-fi"></a>
     <a href="https://discord.gg/wj9ycNgHV6"><img src="https://img.shields.io/badge/Discord-join-5865f2?style=flat-square&logo=discord&logoColor=white" alt="Join the Discord"></a>
   </p>
 
   <p>
     <a href="https://aerimusic.app/">Website</a> ·
-    <a href="https://github.com/grapedjuice/ytm-rs/releases/latest">Download</a> ·
+    <a href="https://github.com/ucenxyz/ytm-rs/releases/latest">Download (Custom Fork)</a> ·
+    <a href="#whats-different-in-this-fork">What's different</a> ·
     <a href="#features">Features</a> ·
     <a href="#installation">Installation</a> ·
     <a href="#building-from-source">Build from source</a> ·
-    <a href="https://github.com/grapedjuice/ytm-rs/discussions">Discussions</a> ·
-    <a href="https://discord.gg/wj9ycNgHV6">Discord</a>
+    <a href="https://github.com/grapedjuice/ytm-rs">Upstream repo</a>
   </p>
 </div>
+
+## What's Different in This Fork
+
+This fork builds on top of [`grapedjuice/ytm-rs`](https://github.com/grapedjuice/ytm-rs) **v0.5.0** with two main additions:
+
+<p align="center">
+  <img src="docs/readme/custom/pip-controls.jpg" alt="Custom video mini player with bottom control bar and right-edge queue tab" width="49%">
+  <img src="docs/readme/custom/pip-playlist.jpg" alt="Custom video mini player with translucent right-side playlist panel open" width="49%">
+</p>
+
+- **GPU-accelerated video playback (`libmpv`):** dynamically loads `libmpv-2.dll` using `d3d11va-copy` hardware decoding and OpenGL FBO rendering (cleanly falls back to CPU OpenH264 if the DLL is missing or a non-OpenGL renderer is selected).
+- **4K / 60fps & fast seeking:** picks VP9, AV1, or H.264 up to the selected quality with automatic fallback to the highest available resolution `<=` limit, paired with a local chunked `&range=` HTTP proxy (parallel prefetch + `401`/`403` auto-refresh).
+- **Customized Video Mini Player (PiP):**
+  - Bottom control bar with seek bar, prev / play-pause / next, mute + volume slider, time readout, remove-current `×`, and queue toggle.
+  - Translucent right-side playlist panel toggled by the right-edge tab or bottom queue button (auto-hides when the pointer leaves the window).
+  - Compact 1-line `From <playlist>` + `Autoplay` row inside PiP for extra queue space.
+  - Smart `×` button on both PiP queue rows and the bottom control bar: removes from **queue + editable own playlist** (with undo), or queue-only for radio / autoplay / non-editable lists.
+
+> **Windows x64 quick start:** download the zip from [Releases](https://github.com/ucenxyz/ytm-rs/releases/latest) and keep `ytm-rs.exe` and `libmpv-2.dll` in the same folder on the default **OpenGL** renderer. (Add an empty `portable.txt` next to them for portable mode.)
 
 <p align="center">
   <img src="docs/readme/v3/hero.webp" alt="Aeri playing the cure by Olivia Rodrigo with synced lyrics in the Apple Music theme, in front of the Home page, with the mini player floating over both" width="100%">
@@ -44,6 +64,7 @@ Most YouTube Music desktop apps are the website running in a hidden browser. Aer
 
 ## Table of contents
 
+- [What's Different in This Fork](#whats-different-in-this-fork)
 - [Why Aeri](#why-aeri)
 - [Features](#features)
 - [Screenshots](#screenshots)
