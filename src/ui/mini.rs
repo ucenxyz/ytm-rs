@@ -2864,8 +2864,10 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
 }
 
 /// Picture in picture: the video filling the window (its cover for a song that plays
-/// after it). Pointed at, previous / play / next over it, pin, the full window and close
-/// at the top right, and a seek line. Drag to move, double-click for the full window.
+/// after it). Pointed at, a bottom bar with seek, previous / play / next, volume and
+/// queue toggle appears, plus pin / full window / close at the top right. Moving the
+/// pointer to the right edge (or toggling the queue button) slides in a translucent
+/// full Up next / playlist panel. Drag the video to move, double-click for the full window.
 pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let r = ctx.content_rect();
@@ -2879,10 +2881,16 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     // The window takes its shape (see `keep_shape`); a song without a video leaves it be.
     app.mini.video_shape = frame.as_ref().map(|tex| tex.size_vec2()).filter(|s| s.x > 0.0 && s.y > 0.0).map(|s| s.x / s.y);
     match (&frame, &video, &track) {
-        (Some(tex), _, _) => {
-            let size = tex.size_vec2();
+        (Some(surf), _, _) => {
+            let size = surf.size_vec2();
             let fit = size * (r.width() / size.x).min(r.height() / size.y);
-            egui::Image::from_texture((tex.id(), fit)).paint_at(ui, Rect::from_center_size(r.center(), fit));
+            let pic = Rect::from_center_size(r.center(), fit);
+            if surf.needs_placeholder(app)
+                && let Some(v) = &video
+            {
+                super::nowplaying::video_placeholder(ui, pic, v, 0.0);
+            }
+            surf.paint(app, ui, pic, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 0.0);
         }
         (None, Some(v), _) => {
             let fit = vec2(16.0, 9.0) * (r.width() / 16.0).min(r.height() / 9.0);
@@ -2892,23 +2900,69 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
         (None, None, None) => icon_at(ui, r.center(), icon::MUSIC, 32.0, theme::text_faint()),
     }
 
-    // The controls, while pointed at (or one has the keyboard).
-    let keys = ["prev", "play", "next", "pin", "full", "close"];
+    let keys = ["prev", "play", "next", "mute", "remove", "queue", "queue-tab", "pin", "full", "close"];
     let btn_id = |key: &str| egui::Id::unique(("pip-btn", key));
     let focused = ctx.memory(|m| m.focused()).is_some_and(|f| keys.iter().any(|k| btn_id(k) == f));
-    let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let reveal = theme::anim_bool(&ctx, "pip-controls", over || focused, 0.15);
-    if reveal <= 0.0 {
+    let hover = ctx.input(|i| i.pointer.hover_pos());
+    let over = hover.is_some_and(|p| r.contains(p));
+    let popup_open = egui::Popup::is_any_open(&ctx);
+    let dragging = app.seek_drag.is_some() || app.row_drag.is_some();
+    let picking = app.queue.sel.on;
+
+    // Right-side playlist drawer: toggled only via the two queue buttons (edge tab or bottom bar),
+    // and hides automatically when the pointer leaves the window just like the player controls.
+    let queue_on_id = egui::Id::unique("pip-queue-on");
+    let mut queue_on = ctx.data(|d| d.get_temp::<bool>(queue_on_id)).unwrap_or(false);
+    let panel_w = (r.width() * 0.46).clamp(220.0_f32.min(r.width()), 340.0).min(r.width());
+    let active_ui = over || focused || popup_open || dragging || picking;
+    let want_queue = (queue_on || picking || app.row_drag.is_some()) && active_ui;
+    let queue_open = theme::anim_bool(&ctx, "pip-queue-open", want_queue, 0.18);
+    if !active_ui && queue_open <= 0.01 && queue_on {
+        queue_on = false;
+        ctx.data_mut(|d| d.insert_temp(queue_on_id, false));
+    }
+
+    let reveal = theme::anim_bool(&ctx, "pip-controls", active_ui, 0.15);
+    if reveal <= 0.0 && queue_open <= 0.0 {
         return;
     }
-    ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha((110.0 * reveal) as u8));
+
+    let slide_x = r.right() - panel_w * queue_open;
+    let vr = Rect::from_min_max(r.min, pos2(slide_x.max(r.left()), r.bottom()));
+
+    // Subtle vertical scrims over the video area so bottom controls and top-right buttons read cleanly.
+    if reveal > 0.0 && vr.width() > 2.0 {
+        let mut scrim = egui::Mesh::default();
+        let top_c = Color32::from_black_alpha((125.0 * reveal) as u8);
+        let clear = Color32::TRANSPARENT;
+        let top_r = Rect::from_min_max(vr.min, pos2(vr.right(), (vr.top() + 56.0).min(vr.bottom())));
+        let i0 = scrim.vertices.len() as u32;
+        scrim.colored_vertex(top_r.left_top(), top_c);
+        scrim.colored_vertex(top_r.right_top(), top_c);
+        scrim.colored_vertex(top_r.right_bottom(), clear);
+        scrim.colored_vertex(top_r.left_bottom(), clear);
+        scrim.add_triangle(i0, i0 + 1, i0 + 2);
+        scrim.add_triangle(i0, i0 + 2, i0 + 3);
+
+        let bot_c = Color32::from_black_alpha((200.0 * reveal) as u8);
+        let bot_r = Rect::from_min_max(pos2(vr.left(), (vr.bottom() - 92.0).max(vr.top())), vr.max);
+        let i1 = scrim.vertices.len() as u32;
+        scrim.colored_vertex(bot_r.left_top(), clear);
+        scrim.colored_vertex(bot_r.right_top(), clear);
+        scrim.colored_vertex(bot_r.right_bottom(), bot_c);
+        scrim.colored_vertex(bot_r.left_bottom(), bot_c);
+        scrim.add_triangle(i1, i1 + 1, i1 + 2);
+        scrim.add_triangle(i1, i1 + 2, i1 + 3);
+        ui.painter().add(scrim);
+    }
+
     let enabled = track.is_some();
     let btn = |ui: &mut Ui, c: Pos2, side: f32, key: &str, name: &str| -> egui::Response {
         let b = Rect::from_center_size(c, Vec2::splat(side));
         let resp = named(ui.interact(b, btn_id(key), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
         if h > 0.0 {
-            ui.painter().circle_filled(c, side / 2.0, Color32::WHITE.gamma_multiply(0.16 * h * reveal));
+            ui.painter().circle_filled(c, side / 2.0, Color32::WHITE.gamma_multiply(0.18 * h * reveal));
         }
         if resp.has_focus() {
             ui.painter().circle_stroke(c, side / 2.0 - 1.0, egui::Stroke::new(1.5, Color32::WHITE));
@@ -2919,48 +2973,312 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
     let live = |resp: &egui::Response| resp.clicked() && (reveal > 0.5 || resp.has_focus());
     let white = Color32::WHITE.gamma_multiply(reveal);
 
-    // Previous, play, next, in the middle.
-    let c = r.center();
-    let gap = (r.width() * 0.16).clamp(48.0, 84.0);
-    let prev = btn(ui, c - vec2(gap, 0.0), 44.0, "prev", crate::tr!("ui-previous"));
-    icon_at(ui, c - vec2(gap, 0.0), icon::SKIP_BACK, 22.0, white);
-    if live(&prev) && enabled {
-        app.prev();
-    }
-    let next = btn(ui, c + vec2(gap, 0.0), 44.0, "next", crate::tr!("ui-next"));
-    icon_at(ui, c + vec2(gap, 0.0), icon::SKIP_FORWARD, 22.0, white);
-    if live(&next) && enabled {
-        app.next();
-    }
-    let play = btn(ui, c, 56.0, "play", if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
-    ui.painter().circle_filled(c, 26.0, white);
-    play_glyph(app, ui, c, 1.3, Color32::BLACK.gamma_multiply(reveal), now);
-    if live(&play) && enabled {
-        app.toggle();
+    if reveal > 0.0 && vr.width() >= 90.0 {
+        // Clickable right-edge tab to toggle the playlist panel (no hover auto-open).
+        if queue_open < 0.15 && vr.height() > 100.0 {
+            let tab = Rect::from_center_size(pos2(vr.right() - 9.0, vr.center().y), vec2(18.0, 46.0));
+            let tab_resp = named(ui.interact(tab, btn_id("queue-tab"), Sense::click()), crate::tr!("ui-queue"))
+                .on_hover_text(crate::tr!("ui-queue"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let th = theme::anim_bool(ui.ctx(), tab_resp.id.with("h"), tab_resp.hovered(), 0.12);
+            ui.painter().rect_filled(tab, 6.0, Color32::from_black_alpha(((105.0 + 70.0 * th) * reveal) as u8));
+            if tab_resp.has_focus() {
+                ui.painter().rect_stroke(tab, 6.0, egui::Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+            }
+            icon_at(ui, tab.center(), icon::LIST_MUSIC, 12.0, white.gamma_multiply(0.8 + 0.2 * th));
+            if live(&tab_resp) {
+                queue_on = !queue_on;
+                ctx.data_mut(|d| d.insert_temp(queue_on_id, queue_on));
+            }
+        }
+
+        // Top right of the video area: close (with no system frame), full window, pin.
+        let mut x = vr.right() - 20.0;
+        let mut corner = |ui: &mut Ui, glyph: char, key: &str, name: &str| -> bool {
+            let resp = btn(ui, pos2(x, vr.top() + 20.0), 30.0, key, name);
+            icon_at(ui, pos2(x, vr.top() + 20.0), glyph, 15.0, white);
+            x -= 32.0;
+            live(&resp)
+        };
+        if own_close_button() && corner(ui, icon::X, "close", crate::tr!("ui-close")) {
+            close_window(app, &ctx);
+        }
+        if corner(ui, icon::MAXIMIZE_2, "full", &crate::tr!("player-with-shortcut", action = crate::tr!("player-full-window"), key = "Ctrl+M")) {
+            app.actions.push(Action::Mini(false));
+        }
+        let pinned = app.mini.pinned;
+        if corner(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }) {
+            app.mini.set_pinned(&ctx, !pinned);
+        }
+
+        // Bottom control bar: seek line above prev / play / next, volume, time, queue toggle.
+        let bar_h = 54.0;
+        let bar_rect = Rect::from_min_max(pos2(vr.left(), (vr.bottom() - bar_h).max(vr.top())), vr.max);
+        // Absorb drags/clicks on the bar background so scrubbing or missing a button doesn't move the window.
+        ui.interact(bar_rect, egui::Id::unique("pip-bar-bg"), Sense::click_and_drag());
+
+        let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(vr));
+        faded.multiply_opacity(reveal);
+        let seek_pad = 12.0;
+        let seek_rect = Rect::from_min_max(pos2(vr.left() + seek_pad, bar_rect.top() - 2.0), pos2(vr.right() - seek_pad, bar_rect.top() + 18.0));
+        pip_seek_bar(app, &mut faded, seek_rect, track.as_ref());
+
+        let cy = bar_rect.bottom() - 20.0;
+        let mut lx = vr.left() + 20.0;
+        let prev = btn(ui, pos2(lx, cy), 28.0, "prev", crate::tr!("ui-previous"));
+        icon_at(ui, pos2(lx, cy), icon::SKIP_BACK, 16.0, white);
+        if live(&prev) && enabled {
+            app.prev();
+        }
+        lx += 33.0;
+
+        let play = btn(ui, pos2(lx, cy), 32.0, "play", if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
+        ui.painter().circle_filled(pos2(lx, cy), 15.0, white);
+        play_glyph(app, ui, pos2(lx, cy), 0.78, Color32::BLACK.gamma_multiply(reveal), now);
+        if live(&play) && enabled {
+            app.toggle();
+        }
+        lx += 33.0;
+
+        let next = btn(ui, pos2(lx, cy), 28.0, "next", crate::tr!("ui-next"));
+        icon_at(ui, pos2(lx, cy), icon::SKIP_FORWARD, 16.0, white);
+        if live(&next) && enabled {
+            app.next();
+        }
+        lx += 32.0;
+
+        // Right-aligned queue toggle button.
+        let rx_btn = vr.right() - 20.0;
+        let q_btn = btn(ui, pos2(rx_btn, cy), 28.0, "queue", crate::tr!("ui-queue"));
+        if want_queue {
+            ui.painter().circle_filled(pos2(rx_btn, cy), 13.0, app.accent_color().gamma_multiply(0.32 * reveal));
+        }
+        icon_at(ui, pos2(rx_btn, cy), icon::LIST_MUSIC, 15.0, if want_queue { app.accent_color().gamma_multiply(reveal) } else { white });
+        if live(&q_btn) {
+            queue_on = !queue_on;
+            ctx.data_mut(|d| d.insert_temp(queue_on_id, queue_on));
+        }
+        let mut rx = rx_btn - 28.0;
+
+        // Remove current song button (queue + own editable playlist, or queue only for radio/other).
+        if app.queue.index.is_some() {
+            let in_own = app
+                .queue
+                .current_entry()
+                .and_then(|e| e.row.as_ref())
+                .is_some_and(|row| app.editing() && super::collections::own_row_in(&app.lists, app.deleting(), row).is_some());
+            let rm_tip = if in_own { "Remove from queue and playlist" } else { crate::tr!("ui-remove-queue") };
+            let rm_btn = btn(ui, pos2(rx, cy), 28.0, "remove", rm_tip);
+            let rm_col = if rm_btn.hovered() {
+                Color32::from_rgb(255, 110, 110).gamma_multiply(reveal)
+            } else {
+                white
+            };
+            icon_at(ui, pos2(rx, cy), icon::X, 15.0, rm_col);
+            if live(&rm_btn) {
+                app.actions.push(Action::QueueRemoveCurrent);
+            }
+            rx -= 20.0;
+        } else {
+            rx += 8.0;
+        }
+
+        // Mute button + volume slider.
+        let vol = app.audio.volume();
+        let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
+        let pct = crate::tr!("player-volume-level", percent = (vol * 100.0).round());
+        let mute_resp = btn(ui, pos2(lx, cy), 28.0, "mute", &pct);
+        icon_at(ui, pos2(lx, cy), vglyph, 16.0, white);
+        if live(&mute_resp) {
+            toggle_mute(app, ui);
+        }
+        if mute_resp.hovered() {
+            let scroll = super::autoscroll::wheel_y(ui);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        lx += 18.0;
+
+        let slider_avail = (rx - lx - 6.0).min(76.0);
+        if slider_avail >= 40.0 {
+            let slider = Rect::from_min_max(pos2(lx, cy - 10.0), pos2(lx + slider_avail, cy + 10.0));
+            pip_volume_slider(app, &mut faded, slider);
+            lx += slider_avail + 10.0;
+        }
+
+        // Time readout when there's room between volume and the queue button.
+        let total = song_length(app, track.as_ref());
+        let pos = app.seek_drag.unwrap_or(app.audio.status.position_smooth().as_secs_f32()).min(total.max(0.0));
+        let time_text = if total > 0.0 {
+            super::fmt_running(pos, total, app.time_left)
+        } else {
+            fmt_time(pos.max(0.0).round() as u32)
+        };
+        let tg = widgets::time_galley(ui, &time_text, theme::regular(11.0), white.gamma_multiply(0.9));
+        let (tw, th) = (tg.size().x, tg.size().y);
+        if rx - lx >= tw + 8.0 {
+            ui.painter().galley(pos2(rx - tw - 4.0, cy - th / 2.0), tg, white.gamma_multiply(0.9));
+        }
     }
 
-    // Top right: close (with no system frame to have one), the full window, pin.
-    let mut x = r.right() - 22.0;
-    let mut corner = |ui: &mut Ui, glyph: char, key: &str, name: &str| -> bool {
-        let resp = btn(ui, pos2(x, r.top() + 22.0), 32.0, key, name);
-        icon_at(ui, pos2(x, r.top() + 22.0), glyph, 16.0, white);
-        x -= 36.0;
-        live(&resp)
-    };
-    if own_close_button() && corner(ui, icon::X, "close", crate::tr!("ui-close")) {
-        close_window(app, &ctx);
-    }
-    if corner(ui, icon::MAXIMIZE_2, "full", &crate::tr!("player-with-shortcut", action = crate::tr!("player-full-window"), key = "Ctrl+M")) {
-        app.actions.push(Action::Mini(false));
-    }
-    let pinned = app.mini.pinned;
-    if corner(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }) {
-        app.mini.set_pinned(&ctx, !pinned);
-    }
+    // Translucent right-side playlist panel using the full shared queue component.
+    if queue_open > 0.0 {
+        let panel_rect = Rect::from_min_max(pos2(slide_x, r.top()), r.max);
+        let alpha = 0.78 * queue_open;
+        ui.painter().rect_filled(panel_rect, 0.0, theme::with_alpha(theme::bg(), alpha));
+        ui.painter().vline(panel_rect.left(), panel_rect.y_range(), egui::Stroke::new(1.0, theme::glass(0.16 * queue_open)));
 
-    let mut faded = ui.new_child(egui::UiBuilder::new().max_rect(r));
-    faded.multiply_opacity(reveal);
-    seek_line(app, &mut faded, r, track.as_ref());
+        // Keep clicks/drags on empty panel space from moving or restoring the window.
+        ui.interact(panel_rect, egui::Id::unique("pip-queue-bg"), Sense::click_and_drag());
+
+        let inner = panel_rect.shrink2(vec2(8.0, 8.0));
+        if inner.width() > 40.0 && inner.height() > 40.0 {
+            let mut q = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            q.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+            q.multiply_opacity(queue_open);
+
+            // Header matching the main queue drawer (Select, Save queue, Clear queue, Close).
+            let header_h = 28.0;
+            let (header_r, _) = q.allocate_exact_size(vec2(q.available_width(), header_h), Sense::hover());
+            let mut hr = header_r.right();
+            let hcy = header_r.center().y;
+            let mut hbtn = |ui: &mut Ui, glyph: char, name: &str| -> bool {
+                let d = 26.0;
+                let br = Rect::from_center_size(pos2(hr - d / 2.0, hcy), Vec2::splat(d));
+                hr -= d + 2.0;
+                let resp = named(ui.interact(br, ui.scope_id().with(("pip-q-hdr", name)), Sense::click()), name)
+                    .on_hover_text(name)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14);
+                if h > 0.0 {
+                    ui.painter().circle_filled(br.center(), d / 2.0, theme::glass(0.12 * h));
+                }
+                icon_at(ui, br.center(), glyph, 14.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                resp.clicked()
+            };
+            if hbtn(&mut q, icon::X, crate::tr!("ui-close-queue")) {
+                ctx.data_mut(|d| d.insert_temp(queue_on_id, false));
+            }
+            if !picking {
+                if app.queue.entries.len() > usize::from(app.queue.index.is_some())
+                    && hbtn(&mut q, icon::TRASH_2, crate::tr!("ui-clear-queue"))
+                {
+                    app.actions.push(Action::QueueClear);
+                }
+                if app.logged_in
+                    && !app.queue.entries.is_empty()
+                    && hbtn(&mut q, icon::LIST_PLUS, crate::tr!("ui-save-queue"))
+                {
+                    app.actions.push(Action::AddToPlaylist(app.queue.songs_once()));
+                }
+            }
+            if !app.queue.entries.is_empty() {
+                let what = if picking { crate::tr!("ui-done") } else { crate::tr!("ui-select") };
+                if hbtn(&mut q, icon::LIST_CHECKS, what) {
+                    if picking {
+                        app.queue.sel.clear();
+                    } else {
+                        app.queue.sel.start();
+                    }
+                }
+            }
+            let title_w = (hr - header_r.left() - 4.0).max(0.0);
+            let label = crate::tr!("ui-up-next");
+            let font = theme::bold(14.0);
+            let th = q.fonts_mut(|f| f.row_height(&font));
+            text_at(&q, pos2(header_r.left(), hcy - th / 2.0), label, font, theme::text(), title_w);
+            q.add_space(2.0);
+            // Inside the mini player playlist, × removes from both the queue and the user's own playlist.
+            q.data_mut(|d| d.insert_temp(egui::Id::unique("queue-x-removes-playlist"), true));
+            super::shell::queue_list_compact(app, &mut q, "pip");
+            q.data_mut(|d| d.insert_temp(egui::Id::unique("queue-x-removes-playlist"), false));
+        }
+    }
+}
+
+/// Video-overlay seek bar for the PiP bottom controls: rounded track, accent fill,
+/// hover knob, A-B loop marks and floating time preview.
+fn pip_seek_bar(app: &mut App, ui: &mut Ui, hit: Rect, track: Option<&crate::model::Track>) {
+    let status = app.audio.status.clone();
+    let total = song_length(app, track);
+    let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
+    let resp = ui.interact(hit, ui.scope_id().with("pip-seek"), Sense::click_and_drag());
+    let resp = if total > 0.0 { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0, pos as f64, crate::tr!("ui-seek")));
+    app.seek_wheel.hover(&resp);
+    let h = theme::anim_bool(ui.ctx(), "pip-seek-h", total > 0.0 && (resp.hovered() || resp.dragged()), 0.14);
+    let thick = 3.0 + 2.0 * h;
+    let line = Rect::from_center_size(hit.center(), vec2(hit.width(), thick));
+    ui.painter().rect_filled(line, thick / 2.0, Color32::WHITE.gamma_multiply(0.28));
+    let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let fill = Rect::from_min_size(line.min, vec2(line.width() * frac, thick));
+    let accent = app.accent_color();
+    ui.painter().rect_filled(fill, thick / 2.0, accent);
+    if total > 0.0 {
+        ui.painter().circle_filled(pos2(fill.right(), line.center().y), 3.0 + 3.0 * h, Color32::WHITE);
+    }
+    super::ab_loop::paint_loop(app, ui, line, total, pos, 0.0, Color32::WHITE);
+    super::ab_loop::loop_menu(app, ui, &resp, line, total, pos);
+    let at = |p: Pos2| ((p.x - line.left()) / line.width().max(1.0)).clamp(0.0, 1.0) * total;
+    if h > 0.0
+        && let Some(p) = resp.hover_pos().or(resp.interact_pointer_pos())
+    {
+        let txt = super::fmt_running(at(p), total, app.time_left);
+        let g = widgets::time_galley(ui, &txt, theme::semibold(11.0), Color32::WHITE);
+        let half = g.size().x / 2.0 + 6.0;
+        let x = p.x.clamp(line.left() + half, line.right() - half);
+        let bg = Rect::from_center_size(pos2(x, line.top() - 12.0), g.size() + vec2(12.0, 5.0));
+        ui.painter().rect_filled(bg, theme::menu_radius() as f32, Color32::from_black_alpha((210.0 * h) as u8));
+        ui.painter().galley(bg.min + vec2(6.0, 2.5), g, Color32::WHITE.gamma_multiply(h));
+    }
+    if total > 0.0
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            app.seek_drag = Some(at(p));
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) || resp.clicked() {
+            app.seek_drag = None;
+            app.actions.push(Action::Seek(at(p)));
+        }
+    }
+}
+
+/// Light-on-video volume slider for the PiP bottom controls, readable in both dark and light themes.
+fn pip_volume_slider(app: &mut App, ui: &mut Ui, slider: Rect) {
+    let vol = app.audio.volume();
+    let vresp = ui.interact(slider, ui.scope_id().with("pip-vol"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    vresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, crate::tr!("ui-volume")));
+    let vh = theme::anim_bool(ui.ctx(), ui.scope_id().with("pip-vol-h"), vresp.hovered() || vresp.dragged(), 0.14);
+    let track_r = Rect::from_center_size(slider.center(), vec2(slider.width(), 3.0 + vh));
+    ui.painter().rect_filled(track_r, 2.0, Color32::WHITE.gamma_multiply(0.30));
+    let fill = Rect::from_min_size(track_r.min, vec2(track_r.width() * vol, track_r.height()));
+    ui.painter().rect_filled(fill, 2.0, Color32::WHITE);
+    ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 3.0 + 3.0 * vh, Color32::WHITE);
+    if let Some(p) = vresp.interact_pointer_pos()
+        && (vresp.dragged() || vresp.clicked())
+    {
+        app.audio.set_volume(((p.x - track_r.left()) / track_r.width().max(1.0)).clamp(0.0, 1.0));
+    }
+    if vresp.hovered() {
+        let scroll = super::autoscroll::wheel_y(ui);
+        if scroll != 0.0 {
+            app.audio.set_volume((vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+        }
+    }
+    if vh > 0.0 {
+        let now_vol = app.audio.volume();
+        let at = pos2(track_r.left() + track_r.width() * now_vol, track_r.top() - 10.0);
+        let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("pip-vol-pct"));
+        ui.ctx().layer_painter(layer).text(
+            at,
+            egui::Align2::CENTER_BOTTOM,
+            format!("{}%", (now_vol * 100.0).round()),
+            theme::semibold(11.0),
+            Color32::WHITE.gamma_multiply(vh),
+        );
+    }
 }
 
 fn own_close_button() -> bool {

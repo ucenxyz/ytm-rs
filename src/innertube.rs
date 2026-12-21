@@ -231,8 +231,8 @@ impl std::fmt::Display for NoH264 {
 
 impl std::error::Error for NoH264 {}
 
-/// The best of `formats` at most `max_height` tall. Of two as tall, the lower frame rate:
-/// a 60 fps video takes twice the decoding, which 720p already can't keep up with.
+/// The best of `formats` at most `max_height` tall for the CPU H.264 decoder. Of two as
+/// tall, the lower frame rate: a 60 fps video takes twice the decoding.
 fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
     let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
     formats
@@ -246,6 +246,51 @@ fn pick_video(formats: &[Value], max_height: u64) -> Option<VideoStream> {
         })
 }
 
+/// The best of `formats` at most `max_height` tall for `libmpv`: accepts VP9, H.264 and AV1
+/// in MP4 or WebM, preferring higher frame rates (60 fps) and VP9 for smooth 4K playback.
+fn pick_video_mpv(formats: &[Value], max_height: u64) -> Option<VideoStream> {
+    let range = |v: &Value| Some((v["start"].as_str()?.parse().ok()?, v["end"].as_str()?.parse().ok()?));
+    let codec_rank = |mime: &str| {
+        if (mime.starts_with("video/webm") || mime.starts_with("video/mp4")) && (mime.contains("vp9") || mime.contains("vp09")) {
+            Some(2u8)
+        } else if mime.starts_with("video/mp4") && mime.contains("avc1") {
+            Some(1u8)
+        } else if mime.starts_with("video/mp4") && mime.contains("av01") {
+            Some(0u8)
+        } else {
+            None
+        }
+    };
+    formats
+        .iter()
+        .filter_map(|f| {
+            let mime = f["mimeType"].as_str()?;
+            let rank = codec_rank(mime)?;
+            let height = f["height"].as_u64()?;
+            if height > max_height {
+                return None;
+            }
+            let _ = f["url"].as_str()?;
+            let fps = f["fps"].as_u64().unwrap_or(0);
+            Some(((height, fps, rank), f))
+        })
+        .max_by_key(|(key, _)| *key)
+        .and_then(|(_, f)| {
+            let init_end = range(&f["initRange"]).map_or(0, |(_, e)| e);
+            let index = range(&f["indexRange"]).unwrap_or((0, 0));
+            Some(VideoStream {
+                url: f["url"].as_str()?.to_owned(),
+                itag: f["itag"].as_u64()? as u32,
+                size: f["contentLength"].as_str().and_then(|n| n.parse().ok()),
+                width: f["width"].as_u64()? as u32,
+                height: f["height"].as_u64()? as u32,
+                init_end,
+                index,
+                user_agent: UA.to_owned(),
+            })
+        })
+}
+
 pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, max_height: u64) -> anyhow::Result<VideoStream> {
     // Its errors go to the log, which no URL of a video's does.
     let resp = player(http, video_id, visitor_data).await.map_err(|e| match e.downcast::<reqwest::Error>() {
@@ -253,7 +298,8 @@ pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
         Err(e) => e,
     })?;
     let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-    pick_video(formats, max_height).ok_or_else(|| NoH264.into())
+    let picked = if crate::mpv::active() { pick_video_mpv(formats, max_height) } else { pick_video(formats, max_height) };
+    picked.ok_or_else(|| NoH264.into())
 }
 
 /// A client the player is asked as, with the profile yt-dlp uses for it
@@ -380,6 +426,21 @@ mod tests {
         };
         assert_eq!(pick_video(&[at(298, 60), at(136, 30)], 720).unwrap().url, "u136");
         assert_eq!(pick_video(&[at(136, 30), at(298, 60)], 720).unwrap().url, "u136");
+        // For libmpv: VP9/AV1/H.264 up to 4K, preferring 60 fps and VP9 over H.264/AV1.
+        let formats_4k = [
+            format(137, "video/mp4; codecs=\"avc1.640028\"", 1080),
+            format(248, "video/webm; codecs=\"vp9\"", 1080),
+            format(303, "video/webm; codecs=\"vp9\"", 1080),
+            format(313, "video/webm; codecs=\"vp9\"", 2160),
+            format(315, "video/webm; codecs=\"vp9\"", 2160),
+            format(401, "video/mp4; codecs=\"av01.0.12M.08\"", 2160),
+        ];
+        let mut formats_4k = formats_4k;
+        formats_4k[2]["fps"] = json!(60);
+        formats_4k[4]["fps"] = json!(60);
+        formats_4k[5]["fps"] = json!(60);
+        assert_eq!(pick_video_mpv(&formats_4k, 2160).unwrap().itag, 315);
+        assert_eq!(pick_video_mpv(&formats_4k, 1080).unwrap().itag, 303);
     }
 
     #[test]

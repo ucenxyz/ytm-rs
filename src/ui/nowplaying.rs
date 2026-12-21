@@ -1674,7 +1674,10 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
     let queue_w = if side && content.width() > 900.0 && !portrait_layout(ui.ctx(), content) { 360.0 } else { 0.0 };
     let queue_h = if side && queue_w == 0.0 { content.height() * 0.45 } else { 0.0 };
     let stage = Rect::from_min_max(content.min, pos2(content.right() - queue_w, content.bottom() - queue_h));
-    let (w, h) = frame.as_ref().map_or((16.0, 9.0), |t| (t.size()[0] as f32, t.size()[1] as f32));
+    let (w, h) = frame.as_ref().map_or((16.0, 9.0), |t| {
+        let s = t.size_vec2();
+        (s.x.max(1.0), s.y.max(1.0))
+    });
     let room_w = match app.look().now_playing.video_max_frac.filter(|_| app.fullscreen) {
         Some(f) => stage.width() * f,
         None => stage.width(),
@@ -1687,9 +1690,13 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
     let picture = Rect::from_center_size(pos2(stage.center().x, top + fit.y / 2.0), fit);
     let look = app.look();
     let radius = egui::CornerRadius::same(look.now_playing.video_radius.unwrap_or(look.cover.radius_pct.map_or(look.cover.radius, |p| p * fit.y)).clamp(0.0, 255.0) as u8);
+    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     match &frame {
-        Some(tex) => {
-            egui::Image::from_texture((tex.id(), fit)).corner_radius(radius).paint_at(ui, picture);
+        Some(surf) => {
+            if surf.needs_placeholder(app) {
+                video_placeholder(ui, picture, track, radius.nw as f32);
+            }
+            surf.paint(app, ui, picture, full_uv, radius.nw as f32);
         }
         None => video_placeholder(ui, picture, track, radius.nw as f32),
     }
@@ -1829,7 +1836,10 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let ctx = ui.ctx().clone();
     ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
     let frame = video_frame(app, &ctx, track);
-    let (w, h) = frame.as_ref().map_or((16.0, 9.0), |t| (t.size()[0] as f32, t.size()[1] as f32));
+    let (w, h) = frame.as_ref().map_or((16.0, 9.0), |t| {
+        let s = t.size_vec2();
+        (s.x.max(1.0), s.y.max(1.0))
+    });
     // Not while typing: into the command palette, say.
     if !ctx.egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Z) && !i.modifiers.any()) {
         set_video_fill(app, !app.video_fill);
@@ -1841,8 +1851,11 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let uv = Rect::from_center_size(content.center(), vec2((rect.width() / scale / w).min(content.width()), (rect.height() / scale / h).min(content.height())));
     let picture = Rect::from_center_size(rect.center(), vec2(uv.width() * w * scale, uv.height() * h * scale));
     match &frame {
-        Some(tex) => {
-            ui.painter().image(tex.id(), picture, uv, Color32::WHITE);
+        Some(surf) => {
+            if surf.needs_placeholder(app) {
+                video_placeholder(ui, picture, track, 0.0);
+            }
+            surf.paint(app, ui, picture, uv, 0.0);
         }
         None => video_placeholder(ui, picture, track, 0.0),
     }
@@ -2206,9 +2219,85 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
     }
 }
 
-/// The video's latest frame in a texture. Keeps the player, and the glow's colours, in
-/// step with what's playing.
-pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::model::Track) -> Option<egui::TextureHandle> {
+/// Either a CPU-uploaded texture (OpenH264 fallback) or a live GPU `libmpv` surface.
+pub(super) enum VideoSurface {
+    Tex(egui::TextureHandle),
+    Mpv((u32, u32)),
+}
+
+impl VideoSurface {
+    pub(super) fn size_vec2(&self) -> Vec2 {
+        match self {
+            Self::Tex(t) => t.size_vec2(),
+            Self::Mpv((w, h)) => vec2(*w as f32, *h as f32),
+        }
+    }
+
+    pub(super) fn needs_placeholder(&self, app: &App) -> bool {
+        match self {
+            Self::Tex(_) => false,
+            Self::Mpv(_) => app.video.as_ref().and_then(|(_, p, _)| p.as_ref()).is_none_or(|p| !p.has_mpv_frame()),
+        }
+    }
+
+    pub(super) fn paint(&self, app: &App, ui: &mut Ui, picture: Rect, uv: Rect, radius: f32) {
+        match self {
+            Self::Tex(t) => {
+                if radius > 0.0 && uv == Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)) {
+                    egui::Image::from_texture((t.id(), picture.size())).corner_radius(egui::CornerRadius::same(radius.clamp(0.0, 255.0) as u8)).paint_at(ui, picture);
+                } else {
+                    ui.painter().image(t.id(), picture, uv, Color32::WHITE);
+                }
+            }
+            Self::Mpv(_) => {
+                if let Some((_, Some(player), _)) = &app.video {
+                    player.paint_mpv(ui, picture, uv, radius);
+                }
+            }
+        }
+    }
+}
+
+fn update_video_effects(app: &mut App, ctx: &egui::Context, image: &egui::ColorImage) {
+    // The background following the picture, a few times a second.
+    if app.look().background.video_backdrop && ctx.input(|i| i.time) - app.video_art_at > 0.25 {
+        app.video_art_at = ctx.input(|i| i.time);
+        if let (Some(bg), Some(mut art)) = (&app.bg, crate::art::from_frame(image)) {
+            let v = crate::preset::active().background.video;
+            // `from_frame` is about as soft as the art's usual six.
+            crate::art::soften(&mut art, v.blur_passes.map_or(0, |n| n.saturating_sub(6)));
+            if v.auto_dim.is_some() || app.dim_bright {
+                app.art_brightness = art.brightness;
+            }
+            bg.set_live(art);
+        }
+    }
+    if app.ambient_light {
+        let colors = crate::video::glow_colors(image);
+        match &mut app.glow {
+            Some(glow) => glow.target = colors,
+            None => {
+                let [w, h] = crate::video::GLOW_SIZE;
+                let glow_img = egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels: vec![Color32::BLACK; w * h] };
+                let tex = ctx.load_texture("video-glow", glow_img, egui::TextureOptions::LINEAR);
+                app.glow = Some(Glow { current: colors.clone(), target: colors, tex });
+            }
+        }
+    }
+    // Where its own black bars are, for filling the screen: a few times a second, the
+    // picture widening as brighter frames show more of it.
+    let now = ctx.input(|i| i.time);
+    if app.video_fill && app.video_full && now - app.video_content_at > 0.5 {
+        app.video_content_at = now;
+        if let Some(seen) = crate::video::content_uv(image) {
+            app.video_content = Some(app.video_content.map_or(seen, |c| c.union(seen)));
+        }
+    }
+}
+
+/// The video's latest frame (or live GPU `libmpv` surface). Keeps the player, and the
+/// glow's colours, in step with what's playing.
+pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::model::Track) -> Option<VideoSurface> {
     // Nothing to show it on: `logic` has stopped the decoder and it stays stopped.
     if app.window_hidden || (app.mini.busy() && !super::mini::video_active()) {
         return None;
@@ -2222,45 +2311,26 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         app.video = Some((track.id.clone(), None, wanted));
     }
     // On its way at another quality: the last picture stays up meanwhile.
-    let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
+    let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone().map(VideoSurface::Tex) };
     if player.failed() {
         return None;
     }
+    if player.is_mpv() {
+        let sz = player.mpv_size().unwrap_or((1280, 720));
+        let want_thumb = app.look().background.video_backdrop || app.ambient_light || (app.video_fill && app.video_full);
+        let has_frame = player.has_mpv_frame();
+        if let Some(img) = player.take_mpv_thumb(want_thumb) {
+            update_video_effects(app, ctx, &img);
+        }
+        if app.playing() {
+            super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
+        } else if !has_frame {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        return Some(VideoSurface::Mpv(sz));
+    }
     if let Some(frame) = player.take_due() {
-        // The background following the picture, a few times a second.
-        if app.look().background.video_backdrop && ctx.input(|i| i.time) - app.video_art_at > 0.25 {
-            app.video_art_at = ctx.input(|i| i.time);
-            if let (Some(bg), Some(mut art)) = (&app.bg, crate::art::from_frame(&frame.image)) {
-                let v = crate::preset::active().background.video;
-                // `from_frame` is about as soft as the art's usual six.
-                crate::art::soften(&mut art, v.blur_passes.map_or(0, |n| n.saturating_sub(6)));
-                if v.auto_dim.is_some() || app.dim_bright {
-                    app.art_brightness = art.brightness;
-                }
-                bg.set_live(art);
-            }
-        }
-        if app.ambient_light {
-            let colors = crate::video::glow_colors(&frame.image);
-            match &mut app.glow {
-                Some(glow) => glow.target = colors,
-                None => {
-                    let [w, h] = crate::video::GLOW_SIZE;
-                    let image = egui::ColorImage { size: [w, h], source_size: vec2(w as f32, h as f32), pixels: vec![Color32::BLACK; w * h] };
-                    let tex = ctx.load_texture("video-glow", image, egui::TextureOptions::LINEAR);
-                    app.glow = Some(Glow { current: colors.clone(), target: colors, tex });
-                }
-            }
-        }
-        // Where its own black bars are, for filling the screen: a few times a second, the
-        // picture widening as brighter frames show more of it.
-        let now = ctx.input(|i| i.time);
-        if app.video_fill && app.video_full && now - app.video_content_at > 0.5 {
-            app.video_content_at = now;
-            if let Some(seen) = crate::video::content_uv(&frame.image) {
-                app.video_content = Some(app.video_content.map_or(seen, |c| c.union(seen)));
-            }
-        }
+        update_video_effects(app, ctx, &frame.image);
         match &mut app.video_frame {
             Some(tex) => overwrite(tex, frame.image),
             None => app.video_frame = Some(ctx.load_texture("music-video", frame.image, egui::TextureOptions::LINEAR)),
@@ -2272,7 +2342,7 @@ pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::mod
         // Paused or still loading: the first frame shows when it's here, or after a seek.
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
-    app.video_frame.clone()
+    app.video_frame.clone().map(VideoSurface::Tex)
 }
 
 // ------------------------------------------------------------------ lyrics

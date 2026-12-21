@@ -3193,9 +3193,94 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
+/// Compact single-line header for the mini player's queue panel: clickable source name on
+/// the left and a compact Autoplay toggle on the right, freeing vertical space for the list.
+fn compact_queue_meta(app: &mut App, ui: &mut Ui) {
+    let h = 22.0;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let cy = row.center().y;
+
+    // Right side: compact checkbox + "Autoplay".
+    let auto_label = "Autoplay";
+    let auto_font = theme::regular(11.5);
+    let auto_g = ui.painter().layout_no_wrap(auto_label.to_owned(), auto_font, Color32::PLACEHOLDER);
+    let box_d = 14.0;
+    let gap = 5.0;
+    let auto_w = box_d + gap + auto_g.size().x + 2.0;
+    let auto_r = Rect::from_min_max(pos2(row.right() - auto_w, row.top()), row.max);
+    let mut auto_resp = named(
+        ui.interact(auto_r, ui.scope_id().with("pip-autoplay"), Sense::click()),
+        crate::tr!("ui-auto-similar"),
+    )
+    .on_hover_text(crate::tr!("ui-auto-similar"))
+    .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if auto_resp.clicked() {
+        app.autoplay = !app.autoplay;
+        auto_resp.mark_changed();
+    }
+    let ah = theme::anim_bool(ui.ctx(), auto_resp.id.with("h"), auto_resp.hovered(), 0.12);
+    let bc = pos2(auto_r.left() + box_d / 2.0, cy);
+    if app.autoplay {
+        ui.painter().circle_filled(bc, box_d / 2.0, app.accent_color());
+        icon_at(ui, bc, icon::CHECK, 9.5, Color32::BLACK);
+    } else {
+        ui.painter().circle_stroke(
+            bc,
+            box_d / 2.0 - 0.5,
+            egui::Stroke::new(1.2, theme::lerp_color(theme::text_dim(), theme::text(), ah)),
+        );
+    }
+    ui.painter().galley(
+        pos2(auto_r.left() + box_d + gap, cy - auto_g.size().y / 2.0),
+        auto_g,
+        theme::lerp_color(theme::text_dim(), theme::text(), ah),
+    );
+
+    // Left side: short source prefix + clickable playlist/album name, elided cleanly.
+    let left_max = (auto_r.left() - 8.0).max(row.left());
+    if let Some((label, name, target)) = app.playing_from()
+        && left_max > row.left() + 24.0
+    {
+        let mut x = row.left();
+        let avail = left_max - x;
+        let tip = format!("{label}: {name}");
+        if avail >= 115.0 {
+            let prefix = "From ";
+            let pg = ui.painter().layout_no_wrap(prefix.to_owned(), theme::regular(11.0), theme::text_dim());
+            let pw = pg.size().x;
+            ui.painter().galley(pos2(x, cy - pg.size().y / 2.0), pg, theme::text_dim());
+            x += pw;
+        }
+        let name_w = (left_max - x).max(0.0);
+        let font = theme::semibold(12.0);
+        let th = ui.fonts_mut(|f| f.row_height(&font));
+        let (tr, _) = widgets::text_at_elided(ui, pos2(x, cy - th / 2.0), &name, font, theme::text(), name_w);
+        let hit = Rect::from_min_max(pos2(row.left(), row.top()), pos2(tr.right().min(left_max), row.bottom()));
+        let resp = named(ui.interact(hit, ui.scope_id().with("playing-from-compact"), Sense::click()), &tip)
+            .on_hover_text(&tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            ui.painter().hline(tr.x_range(), tr.bottom(), egui::Stroke::new(1.0, theme::text()));
+        }
+        if resp.clicked() {
+            let liked = matches!(&target, Target::Playlist(id) if id == super::lists::LIKED_MUSIC);
+            app.actions.push(if liked { Action::Go(Page::Library(LibTab::Songs)) } else { Action::Open(target) });
+        }
+    }
+}
+
 /// The whole queue, scrolled to the current song when it changes: the songs already
 /// played are above it. Shared by the drawer and now playing.
 pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
+    queue_list_inner(app, ui, salt, false);
+}
+
+/// Compact variant of [`queue_list`] for the mini player (PiP) overlay.
+pub fn queue_list_compact(app: &mut App, ui: &mut Ui, salt: &str) {
+    queue_list_inner(app, ui, salt, true);
+}
+
+fn queue_list_inner(app: &mut App, ui: &mut Ui, salt: &str, compact: bool) {
     let rows = super::pages::Rows::new(app, ui.input(|i| i.time)).without_replay();
     let q = app.look().app.queue_look;
     let differs = q.thumb_radius.is_some() || q.radius.is_some() || q.pad.is_some() || q.hover_border.is_some() || q.image_zoom.is_some() || q.image_dim.is_some();
@@ -3209,12 +3294,16 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
     let picking = app.queue.sel.on;
     let start = app.queue.index.unwrap_or(0);
     // Above the list, so they stay in sight however far up it's scrolled.
-    playing_from(app, ui);
-    autoplay_toggle(ui, &mut app.autoplay, q.side_pad, crate::tr!("ui-auto-similar"));
+    if compact {
+        compact_queue_meta(app, ui);
+    } else {
+        playing_from(app, ui);
+        autoplay_toggle(ui, &mut app.autoplay, q.side_pad, crate::tr!("ui-auto-similar"));
+    }
     if app.jam.is_host() {
         super::jam::order_row(app, ui, q.side_pad);
     }
-    ui.add_space(6.0);
+    ui.add_space(if compact { 4.0 } else { 6.0 });
     // A new current song (or a new queue) brings it back to the top of the list.
     let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
     let shown = egui::Id::unique(("queue-at", salt));

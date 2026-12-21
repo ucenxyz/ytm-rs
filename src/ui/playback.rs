@@ -1073,7 +1073,7 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
     }

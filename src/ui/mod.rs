@@ -281,6 +281,10 @@ pub enum Action {
     Go(Page),
     QueueJump(usize),
     QueueRemove(usize),
+    /// Remove a queued song from both the queue and its own editable playlist (mini player ×).
+    QueueRemoveAndPlaylist(usize, std::sync::Arc<queue::Row>),
+    /// Remove the currently playing song from the queue (and its own editable playlist, if any), advancing to the next song.
+    QueueRemoveCurrent,
     /// The songs the picking in the queue picked out, the one playing staying.
     QueueRemoveMany(Vec<usize>),
     /// A song in the queue moves to just after the one playing.
@@ -1553,7 +1557,7 @@ impl App {
             backup_setting_highlight_until: 0.0,
             play_songs: get("play_songs").is_none_or(|v| v == "1"),
             show_video: dev_var("YTM_VIDEO").is_some() || get("show_video").is_some_and(|v| v == "1"),
-            video_quality: get("video_quality").and_then(|v| v.parse().ok()).filter(|h| VIDEO_QUALITIES.contains(h)).unwrap_or(720),
+            video_quality: get("video_quality").and_then(|v| v.parse().ok()).filter(|h| VIDEO_QUALITIES.contains(h)).unwrap_or(1080),
             video: None,
             video_frame: None,
             video_fill: get("video_fill").is_some_and(|v| v == "1"),
@@ -3286,6 +3290,9 @@ impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.settle_now();
         self.listening.quit();
+        if let Some(gl) = gl {
+            crate::mpv::drain_retired(gl);
+        }
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
             crate::shader::destroy_glass(gl);
@@ -3540,9 +3547,9 @@ impl App {
 
 const SESSION_KEY: &str = "session";
 
-/// The heights offered for music videos. Decoding is on the CPU: 720p is easy, 1080p takes
-/// about three times as much.
-const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
+/// The heights offered for music videos. With `libmpv` GPU decoding, 1440p and 2160p (4K)
+/// run smoothly alongside 1080p-360p; without it, CPU OpenH264 is best kept at 720p or below.
+const VIDEO_QUALITIES: [u32; 6] = [2160, 1440, 1080, 720, 480, 360];
 
 /// The pointer moving wakes a frame per event, up to the monitor's rate, and each of those
 /// asks for more: frames wait for 60 fps unless the listener is doing something that wants

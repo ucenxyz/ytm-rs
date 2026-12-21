@@ -18,6 +18,8 @@ pub enum Undo {
     Unlike { targets: Vec<String>, liked: Vec<String>, was: Unliked, send: Box<Req> },
     /// Rows taken out of a playlist.
     Removal { id: String, rows: Vec<Taken> },
+    /// A queued song taken out of both the queue and its own editable playlist.
+    QueueAndRemoval { queue: queue::Saved, id: String, rows: Vec<Taken> },
     /// A playlist deleted, and its card with its place in the library.
     Delete { id: String, card: Option<(usize, Card)> },
     /// A song, album or playlist removed from the library.
@@ -41,7 +43,7 @@ impl Undo {
         match self {
             Undo::Queue(_) => None,
             Undo::Unlike { send, .. } => Some(*send),
-            Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
+            Undo::Removal { id, rows } | Undo::QueueAndRemoval { id, rows, .. } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
             Undo::RemoveFromLibrary { target, .. } => Some(Req::SaveToLibrary { target: *target, save: false }),
         }
@@ -572,19 +574,19 @@ impl App {
     /// ones still waiting for their Undo.
     pub(super) fn removal_failed(&mut self, id: &str) {
         self.lists.edits.removal_failed(id);
-        if let Some(Undo::Removal { id: p, rows }) = &self.undo && p == id {
+        if let Some(Undo::Removal { id: p, rows } | Undo::QueueAndRemoval { id: p, rows, .. }) = &self.undo && p == id {
             self.lists.edits.remove(id, &items(rows));
         }
     }
 
     /// Whether the Undo standing is for song `video_id` taken out of playlist `id`.
     pub(super) fn removal_pending(&self, id: &str, video_id: &str) -> bool {
-        matches!(&self.undo, Some(Undo::Removal { id: p, rows }) if p == id && rows.iter().any(|r| r.track.id == video_id))
+        matches!(&self.undo, Some(Undo::Removal { id: p, rows } | Undo::QueueAndRemoval { id: p, rows, .. }) if p == id && rows.iter().any(|r| r.track.id == video_id))
     }
 
     /// Settled before playlist `id` changes order: rows put back go by the rows near them.
     pub(super) fn settle_removal(&mut self, id: &str) {
-        if matches!(&self.undo, Some(Undo::Removal { id: p, .. }) if p == id) {
+        if matches!(&self.undo, Some(Undo::Removal { id: p, .. } | Undo::QueueAndRemoval { id: p, .. }) if p == id) {
             self.settle();
         }
     }
@@ -643,6 +645,31 @@ impl App {
                 }
                 self.lists.put_back(&id, rows);
                 self.after_put_back(&id);
+            }
+            Undo::QueueAndRemoval { queue, id, rows } => {
+                self.toast = None;
+                if let Some(super::Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
+                    && tracks.first().is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
+                {
+                    ticks.put_back(&id);
+                }
+                self.lists.put_back(&id, rows);
+                self.after_put_back(&id);
+                if !self.jam.guest() {
+                    let source = &self.queue_source;
+                    if let Some(go_on) = self.queue.restore(queue, |p| matches!(source, Some(Target::Playlist(cur)) if cur == p)) {
+                        let live = self.queue.fill.as_ref().is_some_and(|f| self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load));
+                        if !live {
+                            self.queue.fill = None;
+                        }
+                        super::jam::queue_came_back(self);
+                        if go_on {
+                            self.next();
+                        } else {
+                            self.prefetch_next();
+                        }
+                    }
+                }
             }
             Undo::Delete { card, .. } => {
                 self.toast = None;

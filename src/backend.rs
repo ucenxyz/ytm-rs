@@ -4088,17 +4088,22 @@ impl Backend {
         };
         let open = |v: ytdlp::Video| async move {
             let mut url = v.url.clone();
-            let ranges = async {
-                let http = self.http();
-                ytdlp::wait_for_file(&http, &url, &v.user_agent, v.available_at, cancel).await?;
-                unless(cancel, crate::video::fetch_ranges(&http, &mut url, &v.user_agent)).await.ok_or(ytdlp::Cancelled)?
+            let (init_end, index) = if crate::mpv::active() {
+                ytdlp::wait_for_file(&self.http(), &url, &v.user_agent, v.available_at, cancel).await?;
+                (0, (0, 0))
+            } else {
+                let ranges = async {
+                    let http = self.http();
+                    ytdlp::wait_for_file(&http, &url, &v.user_agent, v.available_at, cancel).await?;
+                    unless(cancel, crate::video::fetch_ranges(&http, &mut url, &v.user_agent)).await.ok_or(ytdlp::Cancelled)?
+                };
+                // One that can't be fetched isn't offered again.
+                ranges.await.inspect_err(|e| {
+                    if !e.is::<ytdlp::Cancelled>() {
+                        self.listed.forget(video_id);
+                    }
+                })?
             };
-            // One that can't be fetched isn't offered again.
-            let (init_end, index) = ranges.await.inspect_err(|e| {
-                if !e.is::<ytdlp::Cancelled>() {
-                    self.listed.forget(video_id);
-                }
-            })?;
             log::info!("yt-dlp: {video_id} video itag {}", v.itag);
             anyhow::Ok(innertube::VideoStream { url, itag: v.itag, size: v.size, width: v.width, height: v.height, init_end, index, user_agent: v.user_agent })
         };

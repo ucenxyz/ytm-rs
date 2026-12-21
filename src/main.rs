@@ -55,6 +55,7 @@ mod m4a;
 mod mp3;
 mod media;
 mod model;
+mod mpv;
 mod node;
 mod notify;
 mod occluded;

@@ -708,6 +708,32 @@ impl Queue {
         Some(self.left(before))
     }
 
+    /// Take the currently playing song out of the queue, returning the queue before (for
+    /// Undo) and whether another song is now selected to play next.
+    pub fn remove_current(&mut self) -> Option<(Saved, bool)> {
+        let i = self.index?;
+        if i >= self.entries.len() {
+            return None;
+        }
+        let before = self.save();
+        self.picks_removed(i);
+        self.entries.remove(i);
+        let has_next = if i < self.entries.len() {
+            self.index = Some(i);
+            true
+        } else if self.repeat == Repeat::All && !self.entries.is_empty() {
+            self.index = Some(0);
+            true
+        } else if !self.entries.is_empty() {
+            self.index = Some(self.entries.len() - 1);
+            false
+        } else {
+            self.index = None;
+            false
+        };
+        Some((self.left(before), has_next))
+    }
+
     /// Take the songs `rows` name out, the one playing staying (and unpicked): the queue
     /// before, for Undo. `None` when none of them goes.
     pub fn remove_many(&mut self, rows: &[usize]) -> Option<Saved> {

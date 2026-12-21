@@ -577,15 +577,25 @@ impl Shared {
 /// switched exits since the video started). It's told the URL that was refused.
 pub type Refresh = Box<dyn Fn(&str) -> tokio::task::JoinHandle<anyhow::Result<(reqwest::Client, VideoStream)>> + Send>;
 
-/// A video being decoded along with the audio. Stops when dropped.
-pub struct Player {
-    shared: Arc<Shared>,
-    status: Arc<AudioStatus>,
-    height: u32,
+/// A video being decoded along with the audio. Uses `libmpv` GPU playback when available
+/// on OpenGL, falling back to CPU OpenH264 otherwise. Stops when dropped.
+pub struct Player(PlayerKind);
+
+enum PlayerKind {
+    Mpv(crate::mpv::MpvPlayer),
+    Cpu {
+        shared: Arc<Shared>,
+        status: Arc<AudioStatus>,
+        height: u32,
+    },
 }
 
 impl Player {
     pub fn start(stream: VideoStream, status: Arc<AudioStatus>, refresh: Refresh) -> Self {
+        let refresh = match crate::mpv::MpvPlayer::start(&stream, status.clone(), refresh) {
+            Ok(mpv) => return Self(PlayerKind::Mpv(mpv)),
+            Err(refresh) => refresh,
+        };
         let height = stream.height;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
@@ -601,37 +611,80 @@ impl Player {
                 }
             })
             .expect("a thread for the video");
-        Self { shared, status, height }
+        Self(PlayerKind::Cpu { shared, status, height })
     }
 
     /// How tall the stream it plays is: the quality it plays at.
     pub fn height(&self) -> u32 {
-        self.height
+        match &self.0 {
+            PlayerKind::Mpv(p) => p.height(),
+            PlayerKind::Cpu { height, .. } => *height,
+        }
     }
 
-    /// The frame to show now, if a newer one than the last is due.
+    /// Video pixel dimensions `(width, height)` when playing through `libmpv`.
+    pub fn mpv_size(&self) -> Option<(u32, u32)> {
+        match &self.0 {
+            PlayerKind::Mpv(p) => Some(p.size()),
+            PlayerKind::Cpu { .. } => None,
+        }
+    }
+
+    pub fn is_mpv(&self) -> bool {
+        matches!(&self.0, PlayerKind::Mpv(_))
+    }
+
+    pub fn has_mpv_frame(&self) -> bool {
+        match &self.0 {
+            PlayerKind::Mpv(p) => p.has_frame(),
+            PlayerKind::Cpu { .. } => false,
+        }
+    }
+
+    /// Paint the GPU `libmpv` frame into `rect` with `uv` crop and `radius_px` rounded corners.
+    pub fn paint_mpv(&self, ui: &egui::Ui, rect: egui::Rect, uv: egui::Rect, radius_px: f32) {
+        if let PlayerKind::Mpv(p) = &self.0 {
+            p.paint(ui, rect, uv, radius_px);
+        }
+    }
+
+    /// Downscaled thumbnail readback from `libmpv` for ambient light / backdrop / bar detection.
+    pub fn take_mpv_thumb(&self, want: bool) -> Option<egui::ColorImage> {
+        match &self.0 {
+            PlayerKind::Mpv(p) => p.take_thumb(want),
+            PlayerKind::Cpu { .. } => None,
+        }
+    }
+
+    /// The frame to show now, if a newer one than the last is due (CPU backend only).
     pub fn take_due(&self) -> Option<Frame> {
-        let now = self.status.position_smooth().as_secs_f64();
-        let mut frames = self.shared.frames.lock().unwrap();
+        let PlayerKind::Cpu { shared, status, .. } = &self.0 else { return None };
+        let now = status.position_smooth().as_secs_f64();
+        let mut frames = shared.frames.lock().unwrap();
         let mut due = None;
         while frames.front().is_some_and(|f| f.pts <= now) {
             due = frames.pop_front();
         }
         drop(frames);
         // Taken or not: a frame drawn is also when a seek or a resume shows.
-        self.shared.took();
+        shared.took();
         due
     }
 
     /// It can't play: the picture stays.
     pub fn failed(&self) -> bool {
-        self.shared.failed.load(Ordering::Relaxed)
+        match &self.0 {
+            PlayerKind::Mpv(p) => p.failed(),
+            PlayerKind::Cpu { shared, .. } => shared.failed.load(Ordering::Relaxed),
+        }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.shared.stop();
+        if let PlayerKind::Cpu { shared, .. } = &self.0 {
+            shared.stop();
+        }
     }
 }
 
@@ -1187,7 +1240,7 @@ mod tests {
         let rx = waiting_thread(shared.clone(), 2);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         let status = Arc::new(AudioStatus::default());
-        let player = Player { shared: shared.clone(), status, height: 0 };
+        let player = Player(PlayerKind::Cpu { shared: shared.clone(), status, height: 0 });
         // Nothing due yet (the clock is at 0), but the thread is told to look again.
         assert!(player.take_due().is_none());
         drop(player);

@@ -217,6 +217,74 @@ impl App {
                     self.prefetch_next();
                 }
             }
+            Action::QueueRemoveAndPlaylist(i, row) => {
+                let saved = self.queue.remove(i);
+                let removed = self.own_row(&row).and_then(|pi| {
+                    let playlist = row.playlist.clone();
+                    let c = self.lists.collection_mut(&playlist)?;
+                    let items = vec![(c.tracks[pi].id.clone(), c.set_ids[pi].clone().unwrap_or_default())];
+                    let taken = lists::taken(c, &[pi]);
+                    c.remove_rows(&[pi]);
+                    log::debug!("list {playlist}: removing 1 entry with queue");
+                    self.lists.edits.remove(&playlist, &items);
+                    self.sync_card_count(&playlist);
+                    if self.page_list() == Some(playlist.as_str()) {
+                        self.selection.clear();
+                    }
+                    Some((playlist, taken))
+                });
+                match (saved, removed) {
+                    (Some(queue), Some((id, rows))) => {
+                        self.toast_undo("Removed from queue and playlist", Undo::QueueAndRemoval { queue, id, rows });
+                        self.prefetch_next();
+                    }
+                    (Some(queue), None) => {
+                        self.toast_undo(crate::tr!("status-removed-queue"), Undo::Queue(queue));
+                        self.prefetch_next();
+                    }
+                    (None, Some((id, rows))) => {
+                        self.toast_undo(crate::tr!("status-removed-playlist"), Undo::Removal { id, rows });
+                    }
+                    (None, None) => {}
+                }
+            }
+            Action::QueueRemoveCurrent => {
+                let row = self.queue.current_entry().and_then(|e| e.row.clone()).filter(|r| self.own_row(r).is_some());
+                let Some((queue, has_next)) = self.queue.remove_current() else { return };
+                let removed = row.and_then(|r| {
+                    let pi = self.own_row(&r)?;
+                    let playlist = r.playlist.clone();
+                    let c = self.lists.collection_mut(&playlist)?;
+                    let items = vec![(c.tracks[pi].id.clone(), c.set_ids[pi].clone().unwrap_or_default())];
+                    let taken = lists::taken(c, &[pi]);
+                    c.remove_rows(&[pi]);
+                    log::debug!("list {playlist}: removing current entry with queue");
+                    self.lists.edits.remove(&playlist, &items);
+                    self.sync_card_count(&playlist);
+                    if self.page_list() == Some(playlist.as_str()) {
+                        self.selection.clear();
+                    }
+                    Some((playlist, taken))
+                });
+                match removed {
+                    Some((id, rows)) => self.toast_undo("Removed from queue and playlist", Undo::QueueAndRemoval { queue, id, rows }),
+                    None => self.toast_undo(crate::tr!("status-removed-queue"), Undo::Queue(queue)),
+                }
+                if has_next {
+                    self.drop_pending_play();
+                    self.picked = true;
+                    self.play_current();
+                } else {
+                    self.left_from = None;
+                    self.clear_staged();
+                    self.generation = self.alloc_generation();
+                    self.audio.status.wanted_gen.store(self.generation, std::sync::atomic::Ordering::Relaxed);
+                    self.audio.send(crate::audio::AudioCmd::Stop);
+                    self.buffering = false;
+                    self.seek_drag = None;
+                    self.resume_at = Some(Duration::ZERO);
+                }
+            }
             Action::QueueRemoveMany(rows) => {
                 if let Some(saved) = self.queue.remove_many(&rows) {
                     self.toast_undo(crate::tr!("status-removed-queue"), Undo::Queue(saved));

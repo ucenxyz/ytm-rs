@@ -226,6 +226,10 @@ impl AudioStatus {
         Duration::from_millis(self.position_ms.load(Ordering::Relaxed))
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.playing.load(Ordering::Relaxed)
+    }
+
     /// Position extrapolated to now while playing, so progress moves smoothly between
     /// the engine's 100 ms updates.
     pub fn position_smooth(&self) -> Duration {

@@ -2583,13 +2583,25 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     match o.queue_remove.filter(|_| pointer_on(&base)) {
         Some(i) => {
             let x = Rect::from_center_size(pos2(right - 14.0, cy), Vec2::splat(28.0));
-            let xr = named(ui.interact(x, base.id.with("rm"), Sense::click()), crate::tr!("ui-remove-queue")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let with_playlist = ui
+                .data(|d| d.get_temp::<bool>(egui::Id::unique("queue-x-removes-playlist")).unwrap_or(false))
+                .then_some(o.remove.as_ref())
+                .flatten()
+                .and_then(|rm| match rm {
+                    PlaylistRemove::Queued(row) => Some(row),
+                    PlaylistRemove::PageRow(_) => None,
+                });
+            let label = if with_playlist.is_some() { "Remove from queue and playlist" } else { crate::tr!("ui-remove-queue") };
+            let xr = named(ui.interact(x, base.id.with("rm"), Sense::click()), label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
             if xr.hovered() {
                 ui.painter().circle_filled(x.center(), 14.0, theme::glass(0.16));
             }
             icon_at(ui, x.center(), icon::X, 15.0, if xr.hovered() { theme::text() } else { theme::text_dim() });
             if xr.clicked() {
-                acts.push(Action::QueueRemove(i));
+                acts.push(match with_playlist {
+                    Some(row) => Action::QueueRemoveAndPlaylist(i, row.clone()),
+                    None => Action::QueueRemove(i),
+                });
             }
         }
         None => {

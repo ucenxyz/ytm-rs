@@ -147,12 +147,26 @@ impl Video {
     }
 }
 
-/// The videos in yt-dlp's `-j` output.
+/// The videos in yt-dlp's `-j` output (H.264 MP4 only for the CPU decoder).
+#[cfg(test)]
 fn videos(v: &Value) -> Vec<Video> {
-    let h264 = |f: &Value| {
+    videos_for(v, false)
+}
+
+/// The videos in yt-dlp's `-j` output, optionally including VP9/AV1 in MP4/WebM for `libmpv`.
+fn videos_for(v: &Value, any_codec: bool) -> Vec<Video> {
+    let supported = |f: &Value| {
         let is = |key: &str, what: &str| f[key].as_str() == Some(what);
-        // "https" is a plain file: HLS and DASH fragments are other protocols.
-        is("protocol", "https") && is("ext", "mp4") && is("acodec", "none") && f["vcodec"].as_str().is_some_and(|c| c.starts_with("avc1")) && f["has_drm"].as_bool() != Some(true)
+        if f["has_drm"].as_bool() == Some(true) || !is("protocol", "https") || !is("acodec", "none") {
+            return false;
+        }
+        let vcodec = f["vcodec"].as_str().unwrap_or("");
+        if any_codec {
+            (is("ext", "mp4") || is("ext", "webm"))
+                && (vcodec.starts_with("avc1") || vcodec.starts_with("vp9") || vcodec.starts_with("vp09") || vcodec.starts_with("av01"))
+        } else {
+            is("ext", "mp4") && vcodec.starts_with("avc1")
+        }
     };
     let video = |f: &Value| {
         Some(Video {
@@ -168,13 +182,17 @@ fn videos(v: &Value) -> Vec<Video> {
             available_at: f["available_at"].as_f64(),
         })
     };
-    v["formats"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter(|f| h264(f)).filter_map(video).collect()
+    v["formats"].as_array().map(Vec::as_slice).unwrap_or_default().iter().filter(|f| supported(f)).filter_map(video).collect()
 }
 
 /// The best of `videos` at most `max_height` tall, chosen as `innertube` does: of two as
-/// tall, the lower frame rate.
+/// tall, the lower frame rate when on CPU, or the higher frame rate when `libmpv` is active.
 pub fn pick_video(videos: &[Video], max_height: u32) -> Option<&Video> {
-    videos.iter().filter(|v| v.height <= max_height).max_by_key(|v| (v.height, std::cmp::Reverse(v.fps)))
+    if crate::mpv::active() {
+        videos.iter().filter(|v| v.height <= max_height).max_by_key(|v| (v.height, v.fps))
+    } else {
+        videos.iter().filter(|v| v.height <= max_height).max_by_key(|v| (v.height, std::cmp::Reverse(v.fps)))
+    }
 }
 
 /// The longest wait for a stream's `available_at` (a 30 s ad, and some): one asking
@@ -989,7 +1007,7 @@ fn run(bin: &Path, version: Option<&str>, ask: &Ask, in_place: RwLockReadGuard<'
         opus: is_opus(&v),
         itag: v["format_id"].as_str().and_then(|f| f.split('-').next()?.parse().ok()),
         bitrate: v["abr"].as_f64().or(v["tbr"].as_f64()).filter(|&k| k > 0.0).map(|k| (k * 1000.0) as u64),
-        videos: videos(&v),
+        videos: videos_for(&v, crate::mpv::active()),
     })
 }
 
